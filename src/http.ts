@@ -11,13 +11,12 @@ import { timingSafeEqual } from "node:crypto";
 import { TokenProvider, resolveApiKey } from "./auth.js";
 import { GarminClient } from "./client.js";
 import { buildServer } from "./server.js";
+import { verifySignedToken } from "./oauth.js";
 
 export interface FetchHandlerOptions {
   apiKey?: string;
   apiKeyFile?: string;
-  /** Clients must send `Authorization: Bearer <bearerToken>`. Required: this is your health data. */
   bearerToken: string;
-  /** Path(s) the handler answers on. Default "/mcp". */
   path?: string | string[];
 }
 
@@ -32,10 +31,21 @@ export function createFetchHandler(opts: FetchHandlerOptions): (request: Request
   return async (request) => {
     const url = new URL(request.url);
     if (!paths.has(url.pathname)) return new Response("Not found", { status: 404 });
-    const given = Buffer.from(request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "");
-    if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
-      return new Response("Unauthorized", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
+
+    const rawToken = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim() ?? "";
+    const given = Buffer.from(rawToken);
+    const matchesStatic = given.length === expected.length && timingSafeEqual(given, expected);
+    const matchesOAuth = !matchesStatic && verifySignedToken(rawToken, "access") !== null;
+
+    if (!matchesStatic && !matchesOAuth) {
+      return new Response("Unauthorized", {
+        status: 401,
+        headers: {
+          "WWW-Authenticate": `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource"`,
+        },
+      });
     }
+
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
@@ -45,7 +55,6 @@ export function createFetchHandler(opts: FetchHandlerOptions): (request: Request
     try {
       return await transport.handleRequest(request);
     } finally {
-      // Nothing to keep: the next request builds its own.
       void transport.close().catch(() => {});
     }
   };
